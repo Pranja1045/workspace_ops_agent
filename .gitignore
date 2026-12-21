@@ -1,9 +1,9 @@
 .env
 token.json
 credentials.json
+audit.log
 audit.jsonl
 __pycache__/
 *.pyc
 .pytest_cache/
 *.db
-audit.log

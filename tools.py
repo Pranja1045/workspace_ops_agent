@@ -182,7 +182,48 @@ def read_emails(limit: int = 3) -> str:
     except Exception as e:
         return f"IMAP Error: {e}"
 
+class ListCalendarEventsInput(BaseModel):
+    max_results: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum number of upcoming calendar events to return (1-20).",
+    )
 
+
+@tool("list_calendar_events", args_schema=ListCalendarEventsInput)
+def list_calendar_events(max_results: int = 5) -> str:
+    """List upcoming events from the user's primary Google Calendar."""
+    try:
+        service = _get_calendar_service()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        events_result = (
+            service.events()
+            .list(
+                calendarId="primary",
+                timeMin=now_iso,
+                maxResults=max_results,
+                singleEvents=True,
+                orderBy="startTime",
+            )
+            .execute()
+        )
+        events = events_result.get("items", [])
+
+        if not events:
+            return "No upcoming events found on your Google Calendar."
+
+        lines = []
+        for idx, ev in enumerate(events, start=1):
+            start = ev.get("start", {}).get("dateTime") or ev.get("start", {}).get("date", "Unknown")
+            end = ev.get("end", {}).get("dateTime") or ev.get("end", {}).get("date", "Unknown")
+            summary = ev.get("summary", "(No Title)")
+            lines.append(f"{idx}. {summary} — {start} to {end}")
+
+        log_audit("list_calendar_events", {"max_results": max_results}, "EXECUTED_READ", f"Fetched {len(events)} events")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Google Calendar API Error: {e}"
 # ---------------------------------------------------------------------------
 # 2. SENSITIVE TOOLS (Write / External) — Protected by LangGraph HITL Gate
 # ---------------------------------------------------------------------------
@@ -311,6 +352,6 @@ def save_meeting_note(filename: str, summary: str, action_items: str) -> str:
 
 
 # Export tool groups cleanly for LangGraph
-SAFE_TOOLS = [read_emails]
+SAFE_TOOLS = [read_emails,list_calendar_events]
 SENSITIVE_TOOLS = [send_email, create_calendar_event, add_todo, save_meeting_note]
 ALL_TOOLS = SAFE_TOOLS + SENSITIVE_TOOLS
