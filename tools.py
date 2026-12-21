@@ -16,6 +16,9 @@ from langchain_core.tools import tool
 from dotenv import load_dotenv
 
 load_dotenv()
+import os
+import json
+from pathlib import Path
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -25,23 +28,42 @@ SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 
 
 def _get_calendar_service():
-    """Authenticate via local OAuth and return a Google Calendar API service."""
+    """Load Google Calendar credentials from Streamlit Secrets (Cloud) or local OAuth."""
     creds = None
     token_path = Path("./token.json")
     creds_path = Path("./credentials.json")
 
-    if token_path.exists():
+    # 1. Streamlit Cloud / environment secret check
+    token_json_env = os.environ.get("GOOGLE_TOKEN_JSON")
+    if not token_json_env:
+        try:
+            import streamlit as st
+            if "GOOGLE_TOKEN_JSON" in st.secrets:
+                token_json_env = st.secrets["GOOGLE_TOKEN_JSON"]
+        except Exception:
+            pass
+
+    if token_json_env:
+        info = json.loads(token_json_env) if isinstance(token_json_env, str) else dict(token_json_env)
+        creds = Credentials.from_authorized_user_info(info, SCOPES)
+    elif token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
 
+    # 2. Refresh or run local browser OAuth flow
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
+            if not token_json_env:
+                token_path.write_text(creds.to_json(), encoding="utf-8")
         else:
             if not creds_path.exists():
-                raise FileNotFoundError("credentials.json not found in project root.")
+                raise FileNotFoundError(
+                    "No Google Calendar credentials found. Add GOOGLE_TOKEN_JSON to Streamlit Secrets "
+                    "or place credentials.json in the project root."
+                )
             flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), SCOPES)
             creds = flow.run_local_server(port=0)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+            token_path.write_text(creds.to_json(), encoding="utf-8")
 
     return build("calendar", "v3", credentials=creds)
 # ---------------------------------------------------------------------------

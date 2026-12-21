@@ -79,8 +79,17 @@ st.title("Workspace Ops Agent")
 # ---------------------------------------------------------------------------
 # Session State & Helpers
 # ---------------------------------------------------------------------------
+# Persist the active thread_id in the URL (?thread=...) so F5 reloads it
 if "thread_id" not in st.session_state:
-    st.session_state.thread_id = str(uuid.uuid4())
+    if "thread" in st.query_params:
+        st.session_state.thread_id = st.query_params["thread"]
+    else:
+        new_id = str(uuid.uuid4())
+        st.session_state.thread_id = new_id
+        st.query_params["thread"] = new_id
+
+config = {"configurable": {"thread_id": st.session_state.thread_id}}
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -120,7 +129,9 @@ def sync_chat_display():
             if text:
                 display.append(("assistant", text))
     st.session_state.messages = display
-
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+    sync_chat_display()
 
 # ---------------------------------------------------------------------------
 # Sidebar
@@ -128,7 +139,9 @@ def sync_chat_display():
 with st.sidebar:
     st.header("Session")
     if st.button("New Conversation", use_container_width=True):
-        st.session_state.thread_id = str(uuid.uuid4())
+        new_id = str(uuid.uuid4())
+        st.session_state.thread_id = new_id
+        st.query_params["thread"] = new_id
         st.session_state.messages = []
         st.rerun()
 
@@ -185,19 +198,48 @@ with right_col:
     pending_calls = get_pending_tool_calls()
 
     if pending_calls:
-        st.warning("Execution **PAUSED** — Review proposed action(s):")
-        for tc in pending_calls:
+        st.warning("Execution **PAUSED** — Review or edit proposed action(s):")
+        edited_calls = []
+
+        for idx, tc in enumerate(pending_calls):
             risk = "HIGH RISK (External)" if tc["name"] == "send_email" else "MEDIUM RISK (Local)"
             badge_color = "red" if tc["name"] == "send_email" else "orange"
+            new_args = {}
+
             with st.container(border=True):
                 st.markdown(f"**Tool:** `{tc['name']}` &nbsp; | &nbsp; :{badge_color}[{risk}]")
-                st.json(tc["args"])
+                for k, v in tc["args"].items():
+                    widget_key = f"edit_{tc['id']}_{k}_{idx}"
+                    val_str = "" if v is None else str(v)
+                    if k in ("body", "summary", "action_items") or len(val_str) > 80:
+                        new_args[k] = st.text_area(k, value=val_str, key=widget_key, height=110)
+                    else:
+                        new_args[k] = st.text_input(k, value=val_str, key=widget_key)
+
+            edited_calls.append({
+                "name": tc["name"],
+                "args": new_args,
+                "id": tc["id"],
+                "type": "tool_call",
+            })
 
         btn_approve, btn_reject = st.columns(2)
         with btn_approve:
             if st.button("Approve & Execute", type="primary", use_container_width=True):
-                for tc in pending_calls:
-                    log_audit(tc["name"], tc["args"], "APPROVED", "Human approved in UI")
+                snapshot = workspace_agent.get_state(config)
+                last_ai_msg = snapshot.values["messages"][-1]
+
+                # Apply edited tool call args back into LangGraph state before resuming
+                updated_msg = AIMessage(
+                    content=last_ai_msg.content,
+                    tool_calls=edited_calls,
+                    id=last_ai_msg.id,
+                )
+                workspace_agent.update_state(config, {"messages": [updated_msg]})
+
+                for tc in edited_calls:
+                    log_audit(tc["name"], tc["args"], "APPROVED_EDITED", "Human reviewed/edited and approved in UI")
+
                 with st.spinner("Executing..."):
                     workspace_agent.invoke(None, config)
                 sync_chat_display()
@@ -235,35 +277,67 @@ with right_col:
     with tab_todo:
         with sqlite3.connect(DB_PATH) as conn:
             rows = conn.execute(
-                "SELECT task, priority, due_date, status FROM todos ORDER BY id DESC"
+                "SELECT id, task, priority, due_date, status FROM todos ORDER BY id DESC"
             ).fetchall()
         if rows:
-            for task, prio, due, status in rows:
+            for row_id, task, prio, due, status in rows:
                 extra = "wa-card-high" if prio == "high" else ""
-                st.markdown(
-                    f'<div class="wa-card {extra}">'
-                    f'<strong>{task}</strong>'
-                    f'<div class="wa-card-meta">Priority: {prio.upper()} &nbsp;•&nbsp; Due: {due or "none"} &nbsp;•&nbsp; {status}</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
+                is_done = status.lower() == "done"
+                title_html = f"<del>{task}</del>" if is_done else f"<strong>{task}</strong>"
+
+                c_card, c_done, c_del = st.columns([4.2, 0.9, 0.9])
+                with c_card:
+                    st.markdown(
+                        f'<div class="wa-card {extra}">'
+                        f'{title_html}'
+                        f'<div class="wa-card-meta">Priority: {prio.upper()} &nbsp;•&nbsp; Due: {due or "none"} &nbsp;•&nbsp; {status}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                with c_done:
+                    btn_label = "↩" if is_done else "✓"
+                    if st.button(btn_label, key=f"todo_toggle_{row_id}", help="Toggle done/pending"):
+                        new_status = "pending" if is_done else "done"
+                        with sqlite3.connect(DB_PATH) as conn:
+                            conn.execute("UPDATE todos SET status = ? WHERE id = ?", (new_status, row_id))
+                            conn.commit()
+                        st.rerun()
+                with c_del:
+                    if st.button("🗑", key=f"todo_del_{row_id}", help="Delete task"):
+                        with sqlite3.connect(DB_PATH) as conn:
+                            conn.execute("DELETE FROM todos WHERE id = ?", (row_id,))
+                            conn.commit()
+                        st.rerun()
         else:
             st.caption("No to-do items yet.")
 
     with tab_cal:
         with sqlite3.connect(DB_PATH) as conn:
             events = conn.execute(
-                "SELECT title, start_iso, end_iso, attendees FROM calendar_events ORDER BY id DESC"
+                "SELECT id, title, start_iso, end_iso, attendees, ics_path FROM calendar_events ORDER BY id DESC"
             ).fetchall()
         if events:
-            for title, start_iso, end_iso, attendees in events:
-                st.markdown(
-                    f'<div class="wa-card">'
-                    f'<strong>{title}</strong>'
-                    f'<div class="wa-card-meta">{start_iso} → {end_iso}<br>Attendees: {attendees or "none"}</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
+            for ev_id, title, start_iso, end_iso, attendees, link_or_path in events:
+                c_card, c_del = st.columns([5, 1])
+                with c_card:
+                    link_html = (
+                        f'<br><a href="{link_or_path}" target="_blank" style="color:#00a884;">Open in Google Calendar</a>'
+                        if link_or_path and str(link_or_path).startswith("http")
+                        else ""
+                    )
+                    st.markdown(
+                        f'<div class="wa-card">'
+                        f'<strong>{title}</strong>'
+                        f'<div class="wa-card-meta">{start_iso} → {end_iso}<br>Attendees: {attendees or "none"}{link_html}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                with c_del:
+                    if st.button("🗑", key=f"cal_del_{ev_id}", help="Remove from local calendar list"):
+                        with sqlite3.connect(DB_PATH) as conn:
+                            conn.execute("DELETE FROM calendar_events WHERE id = ?", (ev_id,))
+                            conn.commit()
+                        st.rerun()
         else:
             st.caption("No calendar events yet.")
 
