@@ -1,0 +1,7 @@
+.env
+token.json
+credentials.json
+audit.jsonl
+__pycache__/
+*.pyc
+.pytest_cache/
